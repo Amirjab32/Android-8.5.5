@@ -1,10 +1,19 @@
-import { Capacitor } from "@capacitor/core";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { Directory, Encoding, Filesystem } from "@capacitor/filesystem";
+import { AppSettingsService, CallRingtoneMode } from "./appSettings";
 
 const CALL_AUDIO_DB_NAME = "focusflow_call_audio_db";
 const CALL_AUDIO_STORE_NAME = "call_audio_files";
 const CALL_AUDIO_DB_VERSION = 1;
 const FS_AUDIO_DIR = "focusflow_call_audio";
+const ACTIVE_CALL_SESSION_STORAGE_KEY = "focusflow_active_call_session";
+
+interface CallRingtoneNativePlugin {
+  play: () => Promise<{ started?: boolean; reason?: string }>;
+  stop: () => Promise<{ stopped?: boolean }>;
+}
+
+const CallRingtoneNative = registerPlugin<CallRingtoneNativePlugin>("CallRingtone");
 
 export interface LocalCallAudioRecord {
   ref: string;
@@ -14,11 +23,66 @@ export interface LocalCallAudioRecord {
   updatedAt: number;
 }
 
+export interface StartCallRingtoneOptions {
+  mode?: CallRingtoneMode;
+  isStillRinging?: () => boolean;
+  requireRingingStatus?: boolean;
+}
+
+export interface XiaomiMelodyNote {
+  freq: number;
+  offsetSec: number;
+  decaySec: number;
+  velocity: number;
+}
+
+// Gentle Xiaomi-inspired marimba/bell pentatonic melody (warm mid-register, phrase pause & rest)
+export const XIAOMI_MELODY_NOTES: ReadonlyArray<XiaomiMelodyNote> = [
+  // Phrase A
+  { freq: 659.25, offsetSec: 0.0, decaySec: 0.30, velocity: 0.85 }, // E5
+  { freq: 783.99, offsetSec: 0.19, decaySec: 0.30, velocity: 0.90 }, // G5
+  { freq: 880.0, offsetSec: 0.38, decaySec: 0.34, velocity: 0.95 }, // A5
+  { freq: 783.99, offsetSec: 0.58, decaySec: 0.38, velocity: 0.80 }, // G5
+  // Phrase B (after ~0.2s breath)
+  { freq: 659.25, offsetSec: 0.96, decaySec: 0.28, velocity: 0.85 }, // E5
+  { freq: 587.33, offsetSec: 1.15, decaySec: 0.28, velocity: 0.85 }, // D5
+  { freq: 783.99, offsetSec: 1.34, decaySec: 0.32, velocity: 0.92 }, // G5
+  { freq: 659.25, offsetSec: 1.55, decaySec: 0.40, velocity: 0.88 }, // E5
+];
+
+const XIAOMI_CYCLE_MS = 3350;
+const XIAOMI_LOWPASS_HZ = 2200;
+
 const objectUrlCache = new Map<string, string>();
 let sharedAudioCtx: AudioContext | null = null;
-let activeRingAudioEl: HTMLAudioElement | null = null;
-let activeRingIntervalId: ReturnType<typeof setInterval> | null = null;
-let activeVibrateIntervalId: ReturnType<typeof setInterval> | null = null;
+
+// Central ringtone lifecycle & generation token registries
+let ringSessionToken = 0;
+const activeOscillators = new Set<OscillatorNode>();
+const activeAudioNodes = new Set<AudioNode>();
+const activeAudioElements = new Set<HTMLAudioElement>();
+const activeRingIntervals = new Set<ReturnType<typeof setInterval>>();
+const activeRingTimeouts = new Set<ReturnType<typeof setTimeout>>();
+
+export function getRingtoneSessionToken(): number {
+  return ringSessionToken;
+}
+
+export function getActiveRingtoneResourceCounts(): {
+  oscillators: number;
+  nodes: number;
+  audioElements: number;
+  intervals: number;
+  timeouts: number;
+} {
+  return {
+    oscillators: activeOscillators.size,
+    nodes: activeAudioNodes.size,
+    audioElements: activeAudioElements.size,
+    intervals: activeRingIntervals.size,
+    timeouts: activeRingTimeouts.size,
+  };
+}
 
 function sanitizeRefForFilename(ref: string): string {
   return ref.replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -374,93 +438,355 @@ export function playDialogueBlipTick(char: string): void {
   }
 }
 
-function playSynthRingBurst(): void {
-  const ctx = getAudioContext();
-  if (!ctx) return;
+function isAndroidNativePlatform(): boolean {
   try {
-    const now = ctx.currentTime;
-    for (let i = 0; i < 2; i++) {
-      const start = now + i * 0.28;
-      const oscA = ctx.createOscillator();
-      const oscB = ctx.createOscillator();
-      const gain = ctx.createGain();
-      oscA.type = "sine";
-      oscB.type = "triangle";
-      oscA.frequency.setValueAtTime(440, start);
-      oscB.frequency.setValueAtTime(523.25, start);
-
-      gain.gain.setValueAtTime(0.001, start);
-      gain.gain.linearRampToValueAtTime(0.14, start + 0.02);
-      gain.gain.setValueAtTime(0.14, start + 0.16);
-      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.24);
-
-      oscA.connect(gain);
-      oscB.connect(gain);
-      gain.connect(ctx.destination);
-      oscA.start(start);
-      oscB.start(start);
-      oscA.stop(start + 0.25);
-      oscB.stop(start + 0.25);
-    }
+    return Capacitor.isNativePlatform() && Capacitor.getPlatform() === "android";
   } catch {
-    // ignore synth errors
+    return false;
   }
 }
 
-export async function startCallRingtone(ringtoneLocalRef?: string): Promise<void> {
+function isActiveCallSessionRingingInStorage(): boolean {
+  if (typeof localStorage === "undefined") return true;
+  try {
+    const raw = localStorage.getItem(ACTIVE_CALL_SESSION_STORAGE_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as { stepStatus?: string; snoozedUntil?: number };
+    if (!parsed || typeof parsed !== "object") return false;
+    if (typeof parsed.snoozedUntil === "number" && parsed.snoozedUntil > 0) return false;
+    return parsed.stepStatus === "ringing";
+  } catch {
+    return false;
+  }
+}
+
+function cleanupSingleAudioElement(audio: HTMLAudioElement): void {
+  try {
+    audio.onended = null;
+    audio.onerror = null;
+    audio.onplay = null;
+    audio.pause();
+    audio.currentTime = 0;
+  } catch {
+    // ignore
+  }
+  activeAudioElements.delete(audio);
+}
+
+async function stopNativeSystemRingtone(): Promise<void> {
+  if (!isAndroidNativePlatform()) return;
+  try {
+    await CallRingtoneNative.stop();
+  } catch {
+    // ignore if plugin unavailable
+  }
+}
+
+function playXiaomiRingPhrase(
+  ctx: AudioContext,
+  isValid: () => boolean
+): boolean {
+  if (!isValid()) return false;
+
+  try {
+    const now = ctx.currentTime + 0.015;
+    const lowpass = ctx.createBiquadFilter();
+    lowpass.type = "lowpass";
+    lowpass.frequency.setValueAtTime(XIAOMI_LOWPASS_HZ, now);
+    lowpass.Q.setValueAtTime(0.7, now);
+
+    const phraseGain = ctx.createGain();
+    phraseGain.gain.setValueAtTime(0.85, now);
+
+    lowpass.connect(phraseGain);
+    phraseGain.connect(ctx.destination);
+    activeAudioNodes.add(lowpass);
+    activeAudioNodes.add(phraseGain);
+
+    for (const note of XIAOMI_MELODY_NOTES) {
+      if (!isValid()) {
+        stopCallRingtone();
+        return false;
+      }
+
+      const start = now + note.offsetSec;
+      const attackEnd = start + 0.010; // 10ms soft attack eliminates clicks/pops
+      const decayEnd = start + note.decaySec;
+
+      const oscFundamental = ctx.createOscillator();
+      const oscWarmth = ctx.createOscillator();
+      const oscShimmer = ctx.createOscillator();
+      const noteGain = ctx.createGain();
+      const warmthGain = ctx.createGain();
+      const shimmerGain = ctx.createGain();
+
+      // Strictly soft sine + small triangle mix (never square or sawtooth)
+      oscFundamental.type = "sine";
+      oscFundamental.frequency.setValueAtTime(note.freq, start);
+
+      oscWarmth.type = "triangle";
+      oscWarmth.frequency.setValueAtTime(note.freq, start);
+
+      oscShimmer.type = "sine";
+      oscShimmer.frequency.setValueAtTime(note.freq * 2, start);
+
+      const peak = 0.22 * note.velocity;
+      noteGain.gain.setValueAtTime(0.0001, start);
+      noteGain.gain.linearRampToValueAtTime(peak, attackEnd);
+      noteGain.gain.exponentialRampToValueAtTime(peak * 0.36, start + note.decaySec * 0.42);
+      noteGain.gain.exponentialRampToValueAtTime(0.0001, decayEnd);
+
+      warmthGain.gain.setValueAtTime(0.22, start);
+      shimmerGain.gain.setValueAtTime(0.18, start);
+
+      oscFundamental.connect(noteGain);
+      oscWarmth.connect(warmthGain);
+      warmthGain.connect(noteGain);
+      oscShimmer.connect(shimmerGain);
+      shimmerGain.connect(noteGain);
+
+      noteGain.connect(lowpass);
+
+      activeOscillators.add(oscFundamental);
+      activeOscillators.add(oscWarmth);
+      activeOscillators.add(oscShimmer);
+      activeAudioNodes.add(noteGain);
+      activeAudioNodes.add(warmthGain);
+      activeAudioNodes.add(shimmerGain);
+
+      const cleanupNote = () => {
+        activeOscillators.delete(oscFundamental);
+        activeOscillators.delete(oscWarmth);
+        activeOscillators.delete(oscShimmer);
+        activeAudioNodes.delete(noteGain);
+        activeAudioNodes.delete(warmthGain);
+        activeAudioNodes.delete(shimmerGain);
+        try {
+          oscFundamental.disconnect();
+          oscWarmth.disconnect();
+          oscShimmer.disconnect();
+          noteGain.disconnect();
+          warmthGain.disconnect();
+          shimmerGain.disconnect();
+        } catch {
+          // ignore
+        }
+      };
+
+      oscFundamental.onended = cleanupNote;
+
+      oscFundamental.start(start);
+      oscWarmth.start(start);
+      oscShimmer.start(start);
+      const stopAt = decayEnd + 0.02;
+      oscFundamental.stop(stopAt);
+      oscWarmth.stop(stopAt);
+      oscShimmer.stop(stopAt);
+    }
+
+    const phraseCleanupTimer = setTimeout(() => {
+      activeRingTimeouts.delete(phraseCleanupTimer);
+      activeAudioNodes.delete(lowpass);
+      activeAudioNodes.delete(phraseGain);
+      try {
+        lowpass.disconnect();
+        phraseGain.disconnect();
+      } catch {
+        // ignore
+      }
+    }, Math.ceil((1.95 + 0.15) * 1000));
+    activeRingTimeouts.add(phraseCleanupTimer);
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function startXiaomiRingtoneLoop(isValid: () => boolean): void {
+  if (!isValid()) return;
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  if (ctx.state === "suspended") {
+    ctx.resume().then(() => {
+      if (!isValid()) {
+        stopCallRingtone();
+      }
+    }).catch(() => {});
+  }
+
+  const runCycle = () => {
+    if (!isValid()) {
+      stopCallRingtone();
+      return;
+    }
+    const activeCtx = getAudioContext();
+    if (!activeCtx || !isValid()) return;
+
+    playXiaomiRingPhrase(activeCtx, isValid);
+
+    if (!isValid()) {
+      stopCallRingtone();
+      return;
+    }
+
+    const nextTimer = setTimeout(() => {
+      activeRingTimeouts.delete(nextTimer);
+      if (!isValid()) {
+        stopCallRingtone();
+        return;
+      }
+      runCycle();
+    }, XIAOMI_CYCLE_MS);
+    activeRingTimeouts.add(nextTimer);
+  };
+
+  runCycle();
+}
+
+export async function startCallRingtone(
+  ringtoneLocalRef?: string,
+  options?: StartCallRingtoneOptions
+): Promise<void> {
   stopCallRingtone();
+  const sessionToken = ringSessionToken;
+
+  const isValid = (): boolean => {
+    if (sessionToken !== ringSessionToken) return false;
+    if (options?.isStillRinging) {
+      try {
+        if (!options.isStillRinging()) return false;
+      } catch {
+        return false;
+      }
+    } else if (options?.requireRingingStatus !== false) {
+      if (!isActiveCallSessionRingingInStorage()) return false;
+    }
+    return true;
+  };
+
+  if (!isValid()) return;
+
+  const mode: CallRingtoneMode =
+    options?.mode ?? AppSettingsService.get().callRingtoneMode ?? "system";
 
   if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
     try {
-      navigator.vibrate([450, 250, 450]);
+      navigator.vibrate([380, 220, 380]);
     } catch {}
-    activeVibrateIntervalId = setInterval(() => {
+    const vibId = setInterval(() => {
+      if (!isValid()) {
+        stopCallRingtone();
+        return;
+      }
       try {
-        navigator.vibrate([450, 250, 450]);
+        navigator.vibrate([380, 220, 380]);
       } catch {}
     }, 2400);
+    activeRingIntervals.add(vibId);
   }
 
-  let audioSrc: string | null = null;
-  if (ringtoneLocalRef) {
-    audioSrc = await getLocalCallAudioPlayableUrl(ringtoneLocalRef);
-  }
-  if (!audioSrc) {
-    audioSrc = "/sounds/urgent.mp3";
-  }
-
-  try {
-    const audio = new Audio(audioSrc);
-    audio.loop = true;
-    audio.volume = 1.0;
-    activeRingAudioEl = audio;
-    await audio.play();
-    return;
-  } catch {
-    activeRingAudioEl = null;
+  // 1. Real Android Device Ringtone via Capacitor Native CallRingtonePlugin
+  if (mode === "system" && isAndroidNativePlatform()) {
+    try {
+      const res = await CallRingtoneNative.play();
+      if (!isValid()) {
+        void stopNativeSystemRingtone();
+        return;
+      }
+      if (res?.started) {
+        return;
+      }
+    } catch {
+      if (!isValid()) return;
+    }
   }
 
-  // Web Audio fallback if Audio element autoplay is blocked or missing
-  playSynthRingBurst();
-  activeRingIntervalId = setInterval(playSynthRingBurst, 2200);
+  // 2. Local recorded/uploaded audio file (when mode is "local")
+  if (mode === "local" && ringtoneLocalRef) {
+    const audioSrc = await getLocalCallAudioPlayableUrl(ringtoneLocalRef);
+    if (!isValid()) return;
+
+    if (audioSrc && typeof Audio !== "undefined") {
+      const audio = new Audio(audioSrc);
+      audio.loop = true;
+      audio.volume = 1.0;
+      activeAudioElements.add(audio);
+
+      try {
+        await audio.play();
+        if (!isValid()) {
+          cleanupSingleAudioElement(audio);
+          return;
+        }
+        return;
+      } catch {
+        cleanupSingleAudioElement(audio);
+        if (!isValid()) return;
+      }
+    }
+  }
+
+  // 3. Gentle Xiaomi Marimba Web Audio melody (for "xiaomi" mode and safe fallback)
+  if (!isValid()) return;
+  startXiaomiRingtoneLoop(isValid);
 }
 
 export function stopCallRingtone(): void {
-  if (activeRingAudioEl) {
+  ringSessionToken += 1;
+
+  void stopNativeSystemRingtone();
+
+  for (const id of activeRingIntervals) {
+    clearInterval(id);
+  }
+  activeRingIntervals.clear();
+
+  for (const id of activeRingTimeouts) {
+    clearTimeout(id);
+  }
+  activeRingTimeouts.clear();
+
+  for (const osc of activeOscillators) {
     try {
-      activeRingAudioEl.pause();
-      activeRingAudioEl.currentTime = 0;
-    } catch {}
-    activeRingAudioEl = null;
+      osc.onended = null;
+      osc.stop();
+    } catch {
+      // ignore if already stopped
+    }
+    try {
+      osc.disconnect();
+    } catch {
+      // ignore
+    }
   }
-  if (activeRingIntervalId) {
-    clearInterval(activeRingIntervalId);
-    activeRingIntervalId = null;
+  activeOscillators.clear();
+
+  for (const node of activeAudioNodes) {
+    try {
+      if ("gain" in node && typeof (node as GainNode).gain?.cancelScheduledValues === "function") {
+        const g = (node as GainNode).gain;
+        const t = sharedAudioCtx?.currentTime ?? 0;
+        g.cancelScheduledValues(t);
+        g.setValueAtTime(0, t);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      node.disconnect();
+    } catch {
+      // ignore
+    }
   }
-  if (activeVibrateIntervalId) {
-    clearInterval(activeVibrateIntervalId);
-    activeVibrateIntervalId = null;
+  activeAudioNodes.clear();
+
+  for (const audio of Array.from(activeAudioElements)) {
+    cleanupSingleAudioElement(audio);
   }
+  activeAudioElements.clear();
+
   if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
     try {
       navigator.vibrate(0);

@@ -25,6 +25,7 @@ import {
   computeRemainingCallTimerSec,
   findNextPendingStepIndex,
   finishActiveCallSession,
+  getActiveCallSessionSync,
   saveActiveCallSession,
   snoozeActiveCallSession,
 } from "@/lib/callScenarios";
@@ -122,16 +123,49 @@ export default function ActiveCallOverlay({
     }
   };
 
-  // Ringtone effect while ringing
+  const isRingingActiveRef = useRef(false);
+  isRingingActiveRef.current = Boolean(
+    shouldRender && session && !session.snoozedUntil && session.stepStatus === "ringing"
+  );
+
+  // Ringtone effect while ringing (StrictMode-safe with generation token & status guard)
   useEffect(() => {
     if (!shouldRender || !session || !scenario || session.stepStatus !== "ringing") {
+      if (variant === "modal") {
+        stopCallRingtone();
+      }
       return;
     }
-    void startCallRingtone(scenario.ringtone_local_ref);
+
+    const activeCallId = session.callId;
+    void startCallRingtone(scenario.ringtone_local_ref, {
+      isStillRinging: () => {
+        if (!isRingingActiveRef.current) return false;
+        const latest = getActiveCallSessionSync();
+        return Boolean(
+          latest &&
+            !latest.snoozedUntil &&
+            latest.callId === activeCallId &&
+            latest.stepStatus === "ringing"
+        );
+      },
+    });
+
     return () => {
+      if (variant === "modal") {
+        stopCallRingtone();
+      }
+    };
+  }, [variant, shouldRender, session?.callId, session?.stepStatus, scenario?.ringtone_local_ref]);
+
+  // Guaranteed ringtone cleanup on overlay unmount
+  useEffect(() => {
+    if (variant !== "modal") return;
+    return () => {
+      isRingingActiveRef.current = false;
       stopCallRingtone();
     };
-  }, [shouldRender, session?.callId, session?.stepStatus, scenario?.ringtone_local_ref]);
+  }, [variant]);
 
   // Step audio vs typewriter dialogue playback
   useEffect(() => {
@@ -256,7 +290,11 @@ export default function ActiveCallOverlay({
           <p className="text-sm font-bold">سناریوی این تماس یافت نشد یا مرحله‌ای ندارد.</p>
           <button
             type="button"
-            onClick={() => finishActiveCallSession()}
+            onClick={() => {
+              isRingingActiveRef.current = false;
+              stopCallRingtone();
+              finishActiveCallSession();
+            }}
             className="rounded-xl bg-indigo-600 hover:bg-indigo-500 px-5 py-2.5 text-xs font-bold text-white cursor-pointer"
           >
             بستن و بازگشت
@@ -267,6 +305,7 @@ export default function ActiveCallOverlay({
   }
 
   const advanceToNextOrFinish = (markLinkedDone: boolean) => {
+    isRingingActiveRef.current = false;
     stopStepAudio();
     stopCallRingtone();
     if (markLinkedDone && !session.isPreview) {
@@ -296,16 +335,18 @@ export default function ActiveCallOverlay({
   };
 
   const handleAnswerCall = () => {
-    stopCallRingtone();
+    isRingingActiveRef.current = false;
     saveActiveCallSession({
       ...session,
       stepStatus: "active_step",
     });
+    stopCallRingtone();
   };
 
   const handleSnoozeCall = () => {
-    stopCallRingtone();
+    isRingingActiveRef.current = false;
     snoozeActiveCallSession(scenario.snooze_minutes);
+    stopCallRingtone();
   };
 
   const handleStartTimer = () => {

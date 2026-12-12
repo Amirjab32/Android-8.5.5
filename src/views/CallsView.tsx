@@ -53,8 +53,15 @@ import {
   getLocalCallAudioPlayableUrl,
   listLocalAudioStatuses,
   saveLocalCallAudio,
+  startCallRingtone,
   startMicrophoneRecording,
+  stopCallRingtone,
 } from "@/lib/callAudio";
+import {
+  APP_SETTINGS_EVENT,
+  AppSettingsService,
+  CallRingtoneMode,
+} from "@/lib/appSettings";
 import { NAV_ITEMS, VIEW_TITLES } from "@/lib/navigation";
 import { getGregorianToday, toPersianDigits, toShamsiShort } from "@/lib/shamsi";
 import ShamsiDatePicker from "@/components/shared/ShamsiDatePicker";
@@ -394,6 +401,10 @@ export default function CallsView() {
   const [habits, setHabits] = useState<Habit[]>(() => HabitStore.list());
   const [tasks, setTasks] = useState<Task[]>(() => TaskStore.list());
   const [audioStatusByRef, setAudioStatusByRef] = useState<Record<string, boolean>>({});
+  const [callRingtoneMode, setCallRingtoneMode] = useState<CallRingtoneMode>(
+    () => AppSettingsService.get().callRingtoneMode
+  );
+  const [isTestingRingtone, setIsTestingRingtone] = useState(false);
 
   const [isEditorOpen, setIsEditorOpen] = useState(false);
   const [draft, setDraft] = useState<ScenarioFormDraft>(() => createEmptyFormDraft());
@@ -435,15 +446,24 @@ export default function CallsView() {
   useEffect(() => {
     reloadAll();
     const onRefresh = () => reloadAll();
+    const syncRingtoneSetting = () => {
+      setCallRingtoneMode(AppSettingsService.get().callRingtoneMode);
+    };
     window.addEventListener("focusflow-data-changed", onRefresh);
     window.addEventListener("focusflow-db-synced", onRefresh);
     window.addEventListener("tasks-updated", onRefresh);
     window.addEventListener("focusflow-habits-updated", onRefresh);
+    window.addEventListener(APP_SETTINGS_EVENT, syncRingtoneSetting);
+    window.addEventListener("focusflow-db-synced", syncRingtoneSetting);
+    window.addEventListener("focusflow-data-changed", syncRingtoneSetting);
     return () => {
       window.removeEventListener("focusflow-data-changed", onRefresh);
       window.removeEventListener("focusflow-db-synced", onRefresh);
       window.removeEventListener("tasks-updated", onRefresh);
       window.removeEventListener("focusflow-habits-updated", onRefresh);
+      window.removeEventListener(APP_SETTINGS_EVENT, syncRingtoneSetting);
+      window.removeEventListener("focusflow-db-synced", syncRingtoneSetting);
+      window.removeEventListener("focusflow-data-changed", syncRingtoneSetting);
     };
   }, [reloadAll]);
 
@@ -458,6 +478,8 @@ export default function CallsView() {
       previewAudioElRef.current = null;
     }
     setPlayingAudioRef(null);
+    stopCallRingtone();
+    setIsTestingRingtone(false);
   }, []);
 
   const cancelActiveRecording = useCallback(() => {
@@ -478,6 +500,30 @@ export default function CallsView() {
       stopPreviewPlayback();
     };
   }, [cancelActiveRecording, stopPreviewPlayback]);
+
+  const handleChangeRingtoneMode = (mode: CallRingtoneMode) => {
+    if (isTestingRingtone) {
+      stopCallRingtone();
+      setIsTestingRingtone(false);
+    }
+    const updated = AppSettingsService.update({ callRingtoneMode: mode });
+    setCallRingtoneMode(updated.callRingtoneMode);
+  };
+
+  const handleToggleTestRingtone = async () => {
+    if (isTestingRingtone) {
+      stopCallRingtone();
+      setIsTestingRingtone(false);
+      return;
+    }
+    stopPreviewPlayback();
+    setIsTestingRingtone(true);
+    const sampleLocalRef = scenarios.find((s) => Boolean(s.ringtone_local_ref))?.ringtone_local_ref;
+    await startCallRingtone(sampleLocalRef, {
+      mode: callRingtoneMode,
+      requireRingingStatus: false,
+    });
+  };
 
   const habitById = useMemo(() => new Map(habits.map((h) => [h.id, h])), [habits]);
   const taskById = useMemo(() => new Map(tasks.map((t) => [t.id, t])), [tasks]);
@@ -917,6 +963,93 @@ export default function CallsView() {
         </div>
       )}
 
+      {/* Call Ringtone Settings */}
+      <div
+        className="rounded-2xl border p-4 space-y-3"
+        style={{ backgroundColor: surfaceBg, borderColor: cardBorder }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="text-xs font-bold flex items-center gap-1.5" style={{ color: fg }}>
+              <Volume2 className="h-4 w-4 text-indigo-400 shrink-0" />
+              <span>تنظیمات صدای زنگ تماس</span>
+            </div>
+            <p className="text-[11px]" style={{ color: fgMuted }}>
+              در اندروید زنگ پیش‌فرض گوشی پخش می‌شود و در مرورگر یا نبود زنگ سیستم، ملودی ملایم شیائومی جایگزین می‌گردد.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleTestRingtone()}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold transition-colors cursor-pointer shrink-0 ${
+              isTestingRingtone
+                ? "border-rose-500/50 bg-rose-500/15 text-rose-400"
+                : "border-emerald-500/40 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20"
+            }`}
+          >
+            {isTestingRingtone ? (
+              <>
+                <Square className="h-3.5 w-3.5" />
+                <span>توقف تست زنگ</span>
+              </>
+            ) : (
+              <>
+                <Play className="h-3.5 w-3.5" />
+                <span>پخش تست زنگ</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          {(
+            [
+              {
+                id: "system" as const,
+                label: "زنگ پیش‌فرض گوشی",
+                desc: "صدای زنگ اصلی اندروید (با fallback ملایم)",
+              },
+              {
+                id: "xiaomi" as const,
+                label: "زنگ ملایم شیائومی",
+                desc: "ملودی ماریمبا و زنگوله نرم بدون شوک",
+              },
+              {
+                id: "local" as const,
+                label: "صدای لوکال",
+                desc: "فایل ضبط‌شده یا انتخابی هر سناریو",
+              },
+            ] as const
+          ).map((opt) => {
+            const active = callRingtoneMode === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => handleChangeRingtoneMode(opt.id)}
+                className={`rounded-xl border p-2.5 text-right transition-colors cursor-pointer ${
+                  active
+                    ? "border-indigo-500 bg-indigo-500/15"
+                    : "hover:bg-white/5"
+                }`}
+                style={active ? undefined : { borderColor: cardBorder, backgroundColor: subSurfaceBg }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-bold" style={{ color: active ? "#a5b4fc" : fg }}>
+                    {opt.label}
+                  </span>
+                  {active && <Check className="h-3.5 w-3.5 text-indigo-400 shrink-0" />}
+                </div>
+                <div className="text-[10px] mt-1 leading-snug" style={{ color: fgMuted }}>
+                  {opt.desc}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Editor Panel */}
       <AnimatePresence>
         {isEditorOpen && (
@@ -1176,6 +1309,21 @@ export default function CallsView() {
                       <span>
                         فایل زنگ «{draft.ringtone_local_label || draft.ringtone_local_ref}» روی این دستگاه پیدا نشد؛ زنگ پیش‌فرض پخش می‌شود مگر فایل را دوباره متصل کنید.
                       </span>
+                    </div>
+                  )}
+
+                  {draft.ringtone_local_ref && callRingtoneMode !== "local" && (
+                    <div className="text-[11px] flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1.5">
+                      <span style={{ color: fgMuted }}>
+                        حالت زنگ فعلی «{callRingtoneMode === "system" ? "زنگ پیش‌فرض گوشی" : "زنگ ملایم شیائومی"}» است.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleChangeRingtoneMode("local")}
+                        className="text-[11px] font-bold text-indigo-400 hover:underline cursor-pointer"
+                      >
+                        فعال‌سازی صدای لوکال
+                      </button>
                     </div>
                   )}
 

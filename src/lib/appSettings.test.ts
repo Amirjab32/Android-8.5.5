@@ -309,4 +309,16 @@ test("normalizeAppSettings migrates exact legacy defaults to امور جانبی
   assert.equal(customPreserved.plannerExtraColumnMeaning, "کدنویسی و ساخت محصول جانبی");
 });
 
+test("normalizeAppSettings and AppSettingsService handle callRingtoneMode safely", () => {
+  const mockStorage = createMockLocalStorage();
+  (globalThis as any).localStorage = mockStorage;
 
+  assert.equal(AppSettingsService.get().callRingtoneMode, "system");
+  assert.equal(normalizeAppSettings({ callRingtoneMode: "invalid" }).callRingtoneMode, "system");
+  assert.equal(normalizeAppSettings({ callRingtoneMode: "xiaomi" }).callRingtoneMode, "xiaomi");
+  assert.equal(normalizeAppSettings({ callRingtoneMode: "local" }).callRingtoneMode, "local");
+
+  const updated = AppSettingsService.update({ callRingtoneMode: "xiaomi" });
+  assert.equal(updated.callRingtoneMode, "xiaomi");
+  assert.equal(AppSettingsService.get().callRingtoneMode, "xiaomi");
+});

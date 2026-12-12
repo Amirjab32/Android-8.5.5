@@ -20,6 +20,8 @@ import {
   GripVertical,
   RefreshCw,
   Trash2,
+  Volume2,
+  Square,
   LucideIcon,
 } from "lucide-react";
 import { useTheme } from "@/lib/ThemeContext";
@@ -29,9 +31,11 @@ import {
   APP_SETTINGS_EVENT,
   AppSettings,
   AppSettingsService,
+  CallRingtoneMode,
   DEFAULT_PLANNER_EXTRA_COLUMN_LABEL,
   DEFAULT_PLANNER_EXTRA_COLUMN_MEANING,
 } from "@/lib/appSettings";
+import { startCallRingtone, stopCallRingtone } from "@/lib/callAudio";
 import {
   DELETED_ITEMS_KEY,
   MotivationStore,
@@ -140,6 +144,10 @@ const CATEGORIES: CategoryDef[] = [
       "یادآور",
       "مرور فاصله‌دار",
       "ساعت",
+      "تماس",
+      "زنگ",
+      "شیائومی",
+      "صدای لوکال",
     ],
   },
   {
@@ -397,6 +405,7 @@ export default function SettingsView({ onNavigateView, onOpenBackup }: Props) {
     ok: boolean;
     message: string;
   } | null>(null);
+  const [isTestingCallRingtone, setIsTestingCallRingtone] = useState(false);
 
   const [orderedIds, setOrderedIds] = useState<MainNavId[]>(
     () => appSettings.menuOrder
@@ -474,7 +483,17 @@ export default function SettingsView({ onNavigateView, onOpenBackup }: Props) {
     if (activeCategory === "sync") {
       setDeletedStats(getDeletedItemsStats());
     }
-  }, [activeCategory]);
+    if (activeCategory !== "reminders" && isTestingCallRingtone) {
+      stopCallRingtone();
+      setIsTestingCallRingtone(false);
+    }
+  }, [activeCategory, isTestingCallRingtone]);
+
+  useEffect(() => {
+    return () => {
+      stopCallRingtone();
+    };
+  }, []);
 
   const orderedNavItems = useMemo(
     () => AppSettingsService.getOrderedNavItems(),
@@ -633,6 +652,27 @@ export default function SettingsView({ onNavigateView, onOpenBackup }: Props) {
   const handleSrsTimeChange = (time: string) => {
     if (!time) return;
     setSrsReminder(SrsReminderStore.save({ time }));
+  };
+
+  const handleCallRingtoneModeChange = (mode: CallRingtoneMode) => {
+    if (isTestingCallRingtone) {
+      stopCallRingtone();
+      setIsTestingCallRingtone(false);
+    }
+    setAppSettings(AppSettingsService.update({ callRingtoneMode: mode }));
+  };
+
+  const handleToggleTestCallRingtone = async () => {
+    if (isTestingCallRingtone) {
+      stopCallRingtone();
+      setIsTestingCallRingtone(false);
+      return;
+    }
+    setIsTestingCallRingtone(true);
+    await startCallRingtone(undefined, {
+      mode: appSettings.callRingtoneMode,
+      requireRingingStatus: false,
+    });
   };
 
   const handleSaveServerUrl = () => {
@@ -1479,6 +1519,85 @@ export default function SettingsView({ onNavigateView, onOpenBackup }: Props) {
                       color: fg,
                     }}
                   />
+                </div>
+              </section>
+
+              <section
+                className="rounded-lg border p-4 sm:p-5 space-y-4"
+                style={{
+                  backgroundColor: groupSurface,
+                  borderColor: windowBorder,
+                }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold flex items-center gap-2" style={{ color: fg }}>
+                      <Volume2 className="h-4 w-4" style={{ color: accentBlue }} />
+                      <span>صدای زنگ تماس‌های صوتی</span>
+                    </h3>
+                    <p className="text-xs mt-1 leading-relaxed" style={{ color: fgMuted }}>
+                      انتخاب زنگ پیش‌فرض واقعی گوشی در اندروید، ملودی ملایم شیائومی یا فایل صوتی لوکال سناریوها.
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleTestCallRingtone()}
+                    className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold border transition-colors hover:bg-white/5 cursor-pointer shrink-0"
+                    style={{
+                      backgroundColor: controlSurface,
+                      borderColor: isTestingCallRingtone ? "#f43f5e" : windowBorder,
+                      color: isTestingCallRingtone ? "#fb7185" : fg,
+                    }}
+                  >
+                    {isTestingCallRingtone ? (
+                      <>
+                        <Square className="h-3.5 w-3.5" />
+                        <span>توقف تست</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play className="h-3.5 w-3.5" />
+                        <span>تست پخش زنگ</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: "system" as const, label: "زنگ پیش‌فرض گوشی" },
+                      { id: "xiaomi" as const, label: "زنگ ملایم شیائومی" },
+                      { id: "local" as const, label: "صدای لوکال" },
+                    ] as const
+                  ).map((opt) => {
+                    const active = appSettings.callRingtoneMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleCallRingtoneModeChange(opt.id)}
+                        className="flex items-center justify-between gap-2 rounded-md px-3 py-2 text-xs font-semibold border transition-colors cursor-pointer"
+                        style={
+                          active
+                            ? {
+                                backgroundColor: activeNavBg,
+                                borderColor: activeNavBg,
+                                color: "#ffffff",
+                              }
+                            : {
+                                backgroundColor: controlSurface,
+                                borderColor: windowBorder,
+                                color: fg,
+                              }
+                        }
+                      >
+                        <span>{opt.label}</span>
+                        {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
                 </div>
               </section>
             </div>

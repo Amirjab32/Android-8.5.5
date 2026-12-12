@@ -12,6 +12,18 @@ export const DEFAULT_PLANNER_EXTRA_COLUMN_LABEL = "امور جانبی";
 export const DEFAULT_PLANNER_EXTRA_COLUMN_MEANING =
   "فعالیت‌های مفید یا ضروریِ غیرمرتبط با هدف اصلی (مانند کار و مغازه، کارهای خانه و اسکان، امور اداری/اجرایی و کارهای متفرقه مفید) که نه مطالعه و تمرین اصلی (مانند چینی و گیتار) هستند و نه استراحت و بطالت. این ساعات نباید جزو پیشرفت هدف اصلی محاسبه شوند و نباید به عنوان استراحت یا تنبلی تحلیل گردند.";
 
+export type CallRingtoneMode = "system" | "xiaomi" | "local";
+
+export const CALL_RINGTONE_MODES: ReadonlyArray<CallRingtoneMode> = [
+  "system",
+  "xiaomi",
+  "local",
+];
+
+export function isCallRingtoneMode(value: unknown): value is CallRingtoneMode {
+  return value === "system" || value === "xiaomi" || value === "local";
+}
+
 export interface AppSettings {
   hiddenMenuIds: MainNavId[];
   menuOrder: MainNavId[];
@@ -20,6 +32,7 @@ export interface AppSettings {
   autoShowIntro: boolean;
   plannerExtraColumnLabel: string;
   plannerExtraColumnMeaning: string;
+  callRingtoneMode: CallRingtoneMode;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -30,6 +43,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   autoShowIntro: true,
   plannerExtraColumnLabel: DEFAULT_PLANNER_EXTRA_COLUMN_LABEL,
   plannerExtraColumnMeaning: DEFAULT_PLANNER_EXTRA_COLUMN_MEANING,
+  callRingtoneMode: "system",
 };
 
 function createDefaultAppSettings(): AppSettings {
@@ -99,6 +113,10 @@ export function normalizeAppSettings(raw: unknown): AppSettings {
       ? rawExtraMeaning
       : DEFAULT_PLANNER_EXTRA_COLUMN_MEANING;
 
+  const callRingtoneMode: CallRingtoneMode = isCallRingtoneMode(obj.callRingtoneMode)
+    ? obj.callRingtoneMode
+    : "system";
+
   return {
     hiddenMenuIds: dedupedHidden,
     menuOrder,
@@ -107,6 +125,7 @@ export function normalizeAppSettings(raw: unknown): AppSettings {
     autoShowIntro: obj.autoShowIntro !== false,
     plannerExtraColumnLabel,
     plannerExtraColumnMeaning,
+    callRingtoneMode,
   };
 }
 
