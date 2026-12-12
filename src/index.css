@@ -1,0 +1,44 @@
+@import "tailwindcss";
+
+:root {
+  --ff-font-sans: "Vazirmatn", ui-sans-serif, system-ui, sans-serif;
+  --ff-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --ff-accent: #6366f1;
+  --ff-accent-soft: rgba(99, 102, 241, 0.12);
+  --ff-success: #10b981;
+  --ff-warning: #f59e0b;
+  --ff-danger: #f43f5e;
+}
+
+html, body {
+  background-color: #0d0d0d;
+  font-family: var(--ff-font-sans);
+  overscroll-behavior-y: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono,
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes taharat-janabat-pulse {
+  0%, 100% {
+    opacity: 0.6;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.taharat-janabat-pulse {
+  animation: taharat-janabat-pulse 3.2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
